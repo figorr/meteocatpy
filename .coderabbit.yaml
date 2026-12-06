@@ -1,0 +1,68 @@
+language: en-US
+
+reviews:
+  profile: chill
+  high_level_summary: true
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  review_status: true
+
+  path_filters:
+    - "!**/__pycache__/**"
+    - "!**/*.pyc"
+    - "!**/.pytest_cache/**"
+    - "!**/.ruff_cache/**"
+    - "!dist/**"
+    - "!build/**"
+    - "!**/*.egg-info/**"
+    - "!**/*.lock"
+
+  path_instructions:
+    - path: "**/*.py"
+      instructions: |
+        Standalone Python library:
+        - Do not import Home Assistant or Meteocat integration modules.
+        - Preserve public API compatibility; flag breaking changes to exported functions/classes and require a version bump and changelog entry.
+        - Use timezone-aware UTC datetimes internally and document local-time conversions.
+        - Add type hints and docstrings to public functions; keep calculations deterministic and free of I/O.
+        - Do not introduce network or file access in calculation code.
+        - Numerical changes must update tests or reference data and state the expected accuracy.
+        - Avoid mutable default arguments, hidden global state and silent exception swallowing.
+    - path: "examples/**"
+      instructions: |
+        - Examples must not contain real API keys or personal data; read the key from an environment variable.
+        - Keep examples runnable and consistent with the current public API.
+    - path: "tests/**"
+      instructions: |
+        - Prefer deterministic tests with fixed dates/times; no real network access.
+        - Cover edge cases (invalid input, missing fields, API errors) and numeric tolerances.
+    - path: "pyproject.toml"
+      instructions: |
+        - Keep the version, Python requirement and dependencies in sync with the package and release notes.
+        - Flag unnecessary, unpinned or duplicated runtime dependencies.
+    - path: ".github/workflows/**"
+      instructions: |
+        - Flag unpinned actions, excessive `permissions`, secret exposure in logs and shell injection in `run` blocks.
+    - path: "README.md"
+      instructions: |
+        - Keep public API examples and documented behaviour in sync with the code.
+
+  tools:
+    ruff:
+      enabled: true
+    yamllint:
+      enabled: true
+    actionlint:
+      enabled: true
+    gitleaks:
+      enabled: true
+    markdownlint:
+      enabled: false
+    pylint:
+      enabled: false
+    flake8:
+      enabled: false
+
+chat:
+  auto_reply: true

@@ -1,0 +1,136 @@
+name: Sync to GitLab
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync (for example v1.0.11)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-to-gitlab
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GL_REMOTE_URL: ${{ secrets.GL_REMOTE_URL }}
+      GL_TOKEN: ${{ secrets.GL_TOKEN }}
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
+    steps:
+      - name: Checkout master with tags
+        uses: actions/checkout@v5
+        with:
+          ref: master
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-bot"
+          git config user.email "bot@github.com"
+
+      - name: Validate configuration
+        run: |
+          set -euo pipefail
+          [ -n "${GL_REMOTE_URL:-}" ] || { echo "::error::GL_REMOTE_URL secret is empty"; exit 1; }
+          [ -n "${GL_TOKEN:-}" ] || { echo "::error::GL_TOKEN secret is empty"; exit 1; }
+          [ -n "${RELEASE_TAG:-}" ] || { echo "::error::No release tag to sync"; exit 1; }
+          git rev-parse --verify "refs/tags/${RELEASE_TAG}" >/dev/null || { echo "::error::Tag ${RELEASE_TAG} not found in the repository"; exit 1; }
+
+      - name: Add GitLab remote
+        run: |
+          set -euo pipefail
+          git remote add gitlab "https://oauth2:${GL_TOKEN}@${GL_REMOTE_URL#https://}"
+
+      - name: Check GitLab history
+        run: |
+          set -euo pipefail
+          git fetch gitlab "+refs/heads/*:refs/remotes/gitlab/*"
+          if ! git show-ref --verify --quiet refs/remotes/gitlab/master; then
+            echo "::error::gitlab/master not found; refusing to sync"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor refs/remotes/gitlab/master master; then
+            echo "::error::GitLab master has commits that GitHub does not have; refusing to overwrite"
+            exit 1
+          fi
+          echo "GitLab master is aligned with GitHub master."
+
+      - name: Show GitLab access
+        run: |
+          set -euo pipefail
+          PROJECT_PATH=$(echo "$GL_REMOTE_URL" | sed -E 's#^https://[^/]+/##; s#\.git$##')
+          PROJECT_PATH_ENCODED=$(python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$PROJECT_PATH")
+          echo "Token info:"
+          curl -sS --header "PRIVATE-TOKEN: ${GL_TOKEN}" \
+            "https://gitlab.com/api/v4/personal_access_tokens/self" \
+            | jq '{name: .name, scopes: .scopes, expires_at: .expires_at, active: .active, user_id: .user_id}' || true
+          echo "Project permissions:"
+          curl -sS --header "PRIVATE-TOKEN: ${GL_TOKEN}" \
+            "https://gitlab.com/api/v4/projects/${PROJECT_PATH_ENCODED}" \
+            | jq '{path: .path_with_namespace, default_branch: .default_branch, permissions: .permissions}' || true
+
+      - name: Push master
+        run: |
+          set -euo pipefail
+          git push gitlab master
+
+      - name: Push release tag
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags gitlab "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Tag ${RELEASE_TAG} already exists on GitLab; skipping."
+          else
+            git push gitlab "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          fi
+
+      - name: Create or update GitLab release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PROJECT_PATH=$(echo "$GL_REMOTE_URL" | sed -E 's#^https://[^/]+/##; s#\.git$##')
+          [ -n "$PROJECT_PATH" ] || { echo "::error::Cannot parse the GitLab project path"; exit 1; }
+          PROJECT_PATH_ENCODED=$(python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$PROJECT_PATH")
+          API="https://gitlab.com/api/v4/projects/${PROJECT_PATH_ENCODED}"
+
+          github_release=$(curl -sS --fail-with-body \
+            --header "Authorization: Bearer ${GH_TOKEN}" \
+            --header "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}") \
+            || { echo "::error::Cannot read the GitHub release ${RELEASE_TAG}"; exit 1; }
+          description=$(echo "$github_release" | jq -r '.body // ""')
+
+          status=$(curl -sS -o /tmp/release.json -w '%{http_code}' \
+            --header "PRIVATE-TOKEN: ${GL_TOKEN}" \
+            "${API}/releases/${RELEASE_TAG}")
+
+          if [ "$status" = "200" ]; then
+            payload=$(jq -n --arg desc "$description" '{description: $desc}')
+            curl --fail-with-body -sS --request PUT "${API}/releases/${RELEASE_TAG}" \
+              --header "PRIVATE-TOKEN: ${GL_TOKEN}" \
+              --header "Content-Type: application/json" \
+              --data "$payload" >/dev/null
+            echo "Release ${RELEASE_TAG} description updated on GitLab."
+          elif [ "$status" = "404" ]; then
+            payload=$(jq -n --arg name "Release ${RELEASE_TAG}" --arg tag "${RELEASE_TAG}" --arg desc "$description" \
+              '{name: $name, tag_name: $tag, description: $desc}')
+            curl --fail-with-body -sS --request POST "${API}/releases" \
+              --header "PRIVATE-TOKEN: ${GL_TOKEN}" \
+              --header "Content-Type: application/json" \
+              --data "$payload" >/dev/null
+            echo "Release ${RELEASE_TAG} created on GitLab."
+          else
+            echo "::error::Unexpected GitLab API status ${status}"
+            cat /tmp/release.json
+            exit 1
+          fi
